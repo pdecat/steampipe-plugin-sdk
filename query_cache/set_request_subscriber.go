@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"github.com/sethvargo/go-retry"
+	"github.com/turbot/go-kit/helpers"
 	sdkproto "github.com/turbot/steampipe-plugin-sdk/v6/grpc/proto"
 	"log"
 	"time"
@@ -85,6 +86,15 @@ func (s *setRequestSubscriber) readAndStreamAsync(ctx context.Context) (chan err
 
 	go func() {
 		defer close(exited)
+		// a panic here (such as a send on a closed channel) would abort the whole plugin process:
+		// turn it into an error for this reader instead. Nothing was sent to streamDone yet,
+		// since every send is followed by a return
+		defer func() {
+			if r := recover(); r != nil {
+				log.Printf("[WARN] readAndStreamAsync recovered panic %v (%s)", r, s.callId)
+				streamDone <- helpers.ToError(r)
+			}
+		}()
 		baseRetryInterval := 1 * time.Millisecond
 		maxRetryInterval := 50 * time.Millisecond
 		backoff := retry.WithCappedDuration(maxRetryInterval, retry.NewExponential(baseRetryInterval))
@@ -122,6 +132,13 @@ func (s *setRequestSubscriber) readAndStreamAsync(ctx context.Context) (chan err
 			}
 
 			for _, row := range rowsTostream {
+				// stop as soon as the execute request is cancelled, before readRowsAsync gets to stop this
+				// reader: nothing may be sent to a cancelled request any more
+				if err := s.streamContext.Err(); err != nil {
+					log.Printf("[INFO] readAndStreamAsync stream context cancelled (%s)", s.callId)
+					streamDone <- err
+					return
+				}
 				// stop if the reader is done: do not stream a row to a query that has stopped reading
 				if ctx.Err() != nil {
 					log.Printf("[INFO] readAndStreamAsync reader stopped (%s)", s.callId)
